@@ -1302,8 +1302,25 @@ def build_oauth_provider(
             **{scope_kwarg: scope},
         )
 
-    from mcp.client.auth.oauth2 import OAuthClientProvider
+    from dataclasses import fields
+
+    from mcp.client.auth.oauth2 import OAuthClientProvider, OAuthContext
     from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata
+
+    class _BasicAuthOAuthContext(OAuthContext):
+        def prepare_token_auth(
+            self, data: dict[str, str], headers: dict[str, str] | None = None
+        ) -> tuple[dict[str, str], dict[str, str]]:
+            data, headers = super().prepare_token_auth(data, headers)
+            # https://github.com/modelcontextprotocol/python-sdk/issues/3138
+            # Delete this workaround once the SDK fixes Basic auth.
+            if (
+                self.client_info
+                and self.client_info.token_endpoint_auth_method == "client_secret_basic"
+                and self.client_info.client_secret
+            ):
+                data.pop("client_id", None)
+            return data, headers
 
     class _RobustOAuthClientProvider(OAuthClientProvider):
         """OAuthClientProvider with cross-process expiry + stale-DCR recovery.
@@ -1567,7 +1584,7 @@ def build_oauth_provider(
                 _CallbackHandler.iss,
             )
 
-    return _RobustOAuthClientProvider(
+    provider = _RobustOAuthClientProvider(
         server_url=server_url,
         client_metadata=client_metadata,
         storage=storage,
@@ -1575,6 +1592,14 @@ def build_oauth_provider(
         callback_handler=callback_handler,
         client_metadata_url=client_metadata_url,
     )
+    provider.context = _BasicAuthOAuthContext(
+        **{
+            field.name: getattr(provider.context, field.name)
+            for field in fields(provider.context)
+            if field.init
+        }
+    )
+    return provider
 
 
 # ---------------------------------------------------------------------------
