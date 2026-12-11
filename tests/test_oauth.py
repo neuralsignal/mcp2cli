@@ -1521,3 +1521,81 @@ class TestManualCallbackEndToEnd:
         assert token_forms[0].get("code") == "THE-CODE"
         assert token_forms[0].get("code_verifier"), "PKCE verifier must be sent"
         assert final.headers.get("authorization") == "Bearer TOKEN-OK"
+
+
+class TestRefreshRejectionDiagnostics:
+    """A definitive refresh rejection names the server's reason on stderr
+    before the cache wipe, without leaking tokens."""
+
+    def test_definitive_rejection_prints_reason(self, tmp_path, monkeypatch, capsys):
+        import anyio
+
+        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+        provider = mcp2cli.build_oauth_provider(
+            "https://example.com/mcp",
+            redirect_uri="http://localhost:19884/callback",
+            manual_callback=True,
+        )
+        leaked = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLXZhbHVl"
+        body = json.dumps(
+            {
+                "error": "invalid_grant",
+                "error_description": f"refresh token {leaked} expired",
+                "refresh_token": "must-never-print-this",
+            }
+        ).encode()
+        response = _token_endpoint_response(400, body)
+
+        async def _drive():
+            await provider._initialize()
+            assert await provider._handle_refresh_response(response) is False
+
+        anyio.run(_drive)
+        err = capsys.readouterr().err.strip().splitlines()[-1]
+        assert err == (
+            "mcp2cli: token refresh rejected by example.com: "
+            "400 invalid_grant refresh token [redacted] expired"
+        )
+        assert leaked not in err
+        assert "must-never-print-this" not in err
+
+    def test_non_json_401_and_truncation(self):
+        line = mcp2cli._refresh_rejection_line(
+            _token_endpoint_response(401, b"<html>nope</html>"), b"<html>nope</html>"
+        )
+        assert line == "mcp2cli: token refresh rejected by example.com: 401 (no JSON error body)"
+        long_body = json.dumps({"error": "invalid_client", "error_description": "x " * 500})
+        line = mcp2cli._refresh_rejection_line(
+            _token_endpoint_response(400, long_body.encode()), long_body.encode()
+        )
+        prefix = "mcp2cli: token refresh rejected by example.com: "
+        assert line.startswith(prefix + "400 invalid_client x x")
+        assert len(line) == len(prefix) + 300
+
+    def test_transient_failure_prints_nothing(self, tmp_path, monkeypatch, capsys):
+        import anyio
+
+        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+        provider = mcp2cli.build_oauth_provider(
+            "https://example.com/mcp",
+            redirect_uri="http://localhost:19885/callback",
+            manual_callback=True,
+        )
+        response = _token_endpoint_response(503, b"down")
+
+        async def _drive():
+            await provider._initialize()
+            await provider._handle_refresh_response(response)
+
+        anyio.run(_drive)
+        assert "token refresh rejected" not in capsys.readouterr().err
+
+    def test_newlines_in_error_fields_stay_one_line(self):
+        body = json.dumps(
+            {"error": "invalid_grant\r\n", "error_description": "line one\r\nline two\nthree"}
+        ).encode()
+        line = mcp2cli._refresh_rejection_line(_token_endpoint_response(400, body), body)
+        assert line == (
+            "mcp2cli: token refresh rejected by example.com: "
+            "400 invalid_grant line one line two three"
+        )

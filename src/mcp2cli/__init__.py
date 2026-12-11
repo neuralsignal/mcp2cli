@@ -48,6 +48,35 @@ CONFIG_DIR = Path(
 BAKED_FILE = CONFIG_DIR / "baked.json"
 ARGPARSE_HELP_PERCENT_RE = re.compile(r"(?<!%)%(?![%\(])")
 
+# Any long opaque run (JWTs, bearer/refresh tokens, secrets) is redacted
+# before an OAuth error body reaches stderr.
+_TOKENISH_RE = re.compile(r"[A-Za-z0-9._~+/=-]{20,}")
+_REFRESH_ERROR_MAX = 300
+
+
+def _refresh_rejection_line(response, body: bytes) -> str:
+    """One stderr line naming why the token endpoint rejected a refresh.
+
+    Only ``error`` and ``error_description`` from a JSON body are kept; the
+    rest of the body is never echoed, and token-like runs are redacted.
+    """
+    try:
+        host = response.request.url.host
+    except Exception:  # response built without a request
+        host = "token endpoint"
+    try:
+        payload = json.loads(body)
+    except Exception:
+        payload = None
+    parts = [str(getattr(response, "status_code", "?"))]
+    if isinstance(payload, dict):
+        # Collapse all whitespace (CR/LF included) so the output stays one line.
+        parts += [" ".join(str(payload[k]).split()) for k in ("error", "error_description") if payload.get(k)]
+    else:
+        parts.append("(no JSON error body)")
+    detail = _TOKENISH_RE.sub("[redacted]", " ".join(parts))[:_REFRESH_ERROR_MAX]
+    return f"mcp2cli: token refresh rejected by {host}: {detail}"
+
 
 # ---------------------------------------------------------------------------
 # Data structures
@@ -1414,6 +1443,10 @@ def build_oauth_provider(
                 # client.json/tokens.json in place lets the next run simply
                 # retry the refresh.
                 if await self._refresh_failure_is_definitive(response):
+                    print(
+                        _refresh_rejection_line(response, await response.aread()),
+                        file=sys.stderr,
+                    )
                     self.context.client_info = None
                     storage = self.context.storage
                     if isinstance(storage, FileTokenStorage):
