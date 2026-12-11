@@ -70,7 +70,8 @@ def _refresh_rejection_line(response, body: bytes) -> str:
         payload = None
     parts = [str(getattr(response, "status_code", "?"))]
     if isinstance(payload, dict):
-        parts += [str(payload[k]) for k in ("error", "error_description") if payload.get(k)]
+        # Collapse all whitespace (CR/LF included) so the output stays one line.
+        parts += [" ".join(str(payload[k]).split()) for k in ("error", "error_description") if payload.get(k)]
     else:
         parts.append("(no JSON error body)")
     detail = _TOKENISH_RE.sub("[redacted]", " ".join(parts))[:_REFRESH_ERROR_MAX]

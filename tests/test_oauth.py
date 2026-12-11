@@ -1589,3 +1589,13 @@ class TestRefreshRejectionDiagnostics:
 
         anyio.run(_drive)
         assert "token refresh rejected" not in capsys.readouterr().err
+
+    def test_newlines_in_error_fields_stay_one_line(self):
+        body = json.dumps(
+            {"error": "invalid_grant\r\n", "error_description": "line one\r\nline two\nthree"}
+        ).encode()
+        line = mcp2cli._refresh_rejection_line(_token_endpoint_response(400, body), body)
+        assert line == (
+            "mcp2cli: token refresh rejected by example.com: "
+            "400 invalid_grant line one line two three"
+        )
