@@ -241,6 +241,62 @@ class TestRobustOAuthClientProvider:
     provider alive in its traceback).
     """
 
+    @pytest.mark.parametrize("method", ["client_secret_basic", "client_secret_post"])
+    @pytest.mark.parametrize("grant", ["authorization_code", "refresh_token"])
+    def test_token_request_authentication(self, tmp_path, monkeypatch, method, grant):
+        """Both grants use exactly one client authentication method."""
+        import base64
+        from urllib.parse import parse_qs, quote
+
+        import anyio
+        from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+
+        monkeypatch.setattr(mcp2cli, "OAUTH_DIR", tmp_path / "oauth")
+        provider = mcp2cli.build_oauth_provider(
+            "https://example.com/mcp",
+            redirect_uri="http://localhost:19880/callback",
+            manual_callback=True,
+        )
+        client_id = "test:id"
+        client_secret = "test:secret"
+        provider.context.client_info = OAuthClientInformationFull(
+            client_id=client_id,
+            client_secret=client_secret,
+            token_endpoint_auth_method=method,
+            redirect_uris=["http://localhost:19880/callback"],
+        )
+        provider.context.current_tokens = OAuthToken(
+            access_token="test-access", token_type="Bearer", refresh_token="test-refresh"
+        )
+
+        async def _prepare():
+            if grant == "authorization_code":
+                return await provider._exchange_token_authorization_code(
+                    "test-code", "test-verifier"
+                )
+            return await provider._refresh_token()
+
+        request = anyio.run(_prepare)
+        body = parse_qs(request.content.decode())
+        assert body["grant_type"] == [grant]
+        if grant == "authorization_code":
+            assert body["code"] == ["test-code"]
+            assert body["code_verifier"] == ["test-verifier"]
+            assert body["redirect_uri"] == ["http://localhost:19880/callback"]
+        else:
+            assert body["refresh_token"] == ["test-refresh"]
+        if method == "client_secret_basic":
+            encoded = base64.b64encode(
+                f"{quote(client_id, safe='')}:{quote(client_secret, safe='')}".encode()
+            ).decode()
+            assert request.headers["Authorization"] == f"Basic {encoded}"
+            assert "client_id" not in body
+            assert "client_secret" not in body
+        else:
+            assert "Authorization" not in request.headers
+            assert body["client_id"] == [client_id]
+            assert body["client_secret"] == [client_secret]
+
     def test_initialize_restores_token_expiry_from_sidecar(self, tmp_path, monkeypatch):
         """A fresh process restoring tokens picks up the persisted expiry,
         so an expired access token correctly fails is_token_valid()."""
